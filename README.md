@@ -9,10 +9,12 @@ GPU memory; when a model fills VRAM to its limit, it:
 4. **Runs a bounded training job** (hard timeout — the job is killed if it exceeds it)
 5. **Reloads** the inference model (`POST /load`)
 6. **Health-checks** the reloaded server (never reports "back" without proof)
-7. **Writes a JSON report** of every step, then exits 0 only if everything succeeded
+7. **Probes** it with a real completion request (the server must answer, not just report healthy)
+8. **Writes a JSON report** and appends a line to the trend ledger, then exits 0 only if everything succeeded
 
 The whole cycle is driven by a background watchdog with a single-instance lock,
-cooldown between fires, and a global arm script so it survives reboots.
+cooldown between fires, optional scheduled training, and a global arm script so
+it survives reboots.
 
 Built and verified against [Basalt](https://github.com/lora-network/basalt)-style
 local inference servers on Windows (PowerShell 5.1, NVIDIA GPUs, CUDA training).
@@ -21,16 +23,17 @@ local inference servers on Windows (PowerShell 5.1, NVIDIA GPUs, CUDA training).
 
 | File | Role |
 |---|---|
-| `harness.ps1` | The swap itself: idle-gate → unload → verify → train → reload → health-check → report |
-| `vram-watchdog.ps1` | Background loop: polls VRAM, applies cooldown, fires the harness |
+| `harness.ps1` | The swap itself: idle-gate → unload → verify → train → reload → health-check → probe → report |
+| `vram-watchdog.ps1` | Background loop: polls VRAM, applies cooldown, resolves job specs, fires the harness |
 | `arm-vram-watchdog.ps1` | Idempotent entry point: registers logon autostart + starts the watchdog |
 | `watchdog-config.example.json` | Config template (copy to `watchdog-config.json`) |
 | `detector-train.py` | Example production training job (image-classification CNN, PyTorch) |
-| `smoke-train.py` | Argument-less synthetic smoke-training job (default for quick tests) |
+| `smoke-train.py` | Argument-less synthetic smoke-training job (for quick tests) |
 | `probe-basalt.ps1` | Server probe: status, VRAM, endpoints |
 | `probe-status.ps1` | Probes `/v1/status` and `/api/monitor` |
 | `probe-unload-load.ps1` | Probes unload/load behavior while the server is up |
 | `test-watchdog-fire.ps1` | Fire-path verification (dry-run, safe to run anytime) |
+| `verify-syntax.ps1` | Parser check for all `.ps1`/`.py` files in this folder |
 
 ## Quick start
 
@@ -42,12 +45,13 @@ Python with PyTorch.
 ```powershell
 # 1. Clone anywhere, then create your config from the template
 Copy-Item watchdog-config.example.json watchdog-config.json
-notepad watchdog-config.json   # set trigger_mib, basalt_base, train_script, ...
+notepad watchdog-config.json   # set trigger_mib, base_url, jobs/default_job, ...
 
 # 2. Arm it (registers logon autostart, starts the watchdog loop)
 .\arm-vram-watchdog.ps1
 
 # 3. Verify
+.\vram-watchdog.ps1 -ListJobs
 Get-Content watchdog.log -Tail 20
 Get-Content watchdog-state.json
 ```
@@ -57,32 +61,121 @@ Startup-folder entry `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\ar
 
 ## Configuration
 
-`watchdog-config.json` (all keys optional — built-in defaults shown):
+`watchdog-config.json` (all keys optional — built-in defaults shown). If the
+file is missing, the watchdog falls back to the bundled
+`watchdog-config.example.json` with a warning; an explicit `-ConfigPath` that
+does not exist is a hard error (exit 2).
+
+### Trigger & loop
 
 | Key | Default | Meaning |
 |---|---|---|
-| `enabled` | `true` | Set `false` to keep the loop idle |
-| `trigger_mib` | `14400` | Fire when `nvidia-smi` reports ≥ this many MiB used |
+| `base_url` | `http://127.0.0.1:8083` | Base URL of the inference server |
+| `trigger_mib` | `15360` | Fire when `nvidia-smi` reports ≥ this many MiB used |
+| `trigger_cooldown_min` | `90` | Minimum minutes between fires (attempt recorded before firing, so failures still count) |
 | `poll_sec` | `60` | Seconds between VRAM polls |
-| `cooldown_min` | `10` | Minimum minutes between fires |
-| `idle_wait_sec` | `120` | Max seconds to wait for in-flight requests to drain |
-| `basalt_base` | `http://127.0.0.1:8083` | Base URL of the inference server |
-| `train_script` | `smoke-train.py` (harness default) | Training job to run during the swap; relative paths resolve against the harness folder |
-| `train_args` | `""` | Whitespace-split args passed to the training script |
-| `timeout_sec` | `1800` | Hard timeout for the training job; it is killed if exceeded |
-| `harness_passthrough` | `""` | Extra args appended to every harness invocation |
+| `harness_path` | `harness.ps1` next to the watchdog | Harness script to launch on fire |
+| `state_path` | `watchdog-state.json` next to the watchdog | Cooldown/schedule state file |
+| `train_timeout_sec` | `7200` | Default hard timeout for training jobs (overridable per job) |
+
+### Jobs
+
+The watchdog resolves which training job to run via a `jobs` map. Each entry
+has `train_script` (required), optional `train_args` (array or whitespace
+string) and optional `timeout_sec`:
+
+```json
+{
+  "jobs": {
+    "smoke":    { "train_script": "smoke-train.py", "train_args": "", "timeout_sec": 600 },
+    "detector": { "train_script": "detector-train.py", "train_args": "--epochs 12 --batch 128", "timeout_sec": 3600 }
+  },
+  "default_job": "detector"
+}
+```
+
+- Resolution order: `-Job` flag → `default_job` → the single entry (if only one job is defined).
+- Relative `train_script` paths resolve against the watchdog's folder.
+- **Legacy fallback:** with no `jobs` map, top-level `train_script` /
+  `train_args` / `train_timeout_sec` are used as a job named `default`.
+- `-ListJobs` prints the resolved job table and exits.
+
+### Inference probe
+
+After reload + health-check, the harness proves the server works by POSTing a
+small chat completion (`temperature 0`, no streaming) and requiring non-empty
+output. A probe failure fails the run.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `probe_enabled` | `true` | `false` passes `-SkipProbe` to the harness |
+| `probe_prompt` | `Reply with the single word: pong` | Prompt for the probe completion |
+| `probe_timeout_sec` | `90` | Client timeout for the probe request |
+| `probe_max_tokens` | `32` | Max tokens for the probe completion |
+
+### Scheduled training
+
+Independent of VRAM pressure: fires once per day at `HH:mm` local time,
+idle-gated, cooldown not applied.
+
+```json
+{ "schedule": { "enabled": true, "time": "02:30", "job": "detector" } }
+```
+
+The date of the last scheduled run is tracked in `watchdog-state.json`
+(`last_scheduled_run`), so it fires at most once per day. An unknown scheduled
+job is logged and marked attempted (to avoid daily error spam).
+
+## Watchdog flags
+
+| Flag | Meaning |
+|---|---|
+| `-ConfigPath <file>` | Use an explicit config (hard error if missing) |
+| `-DryRun` | Log the fire plan without launching the harness |
+| `-ScanOnce` | One scan pass, no lock, no loop (safe while a watchdog is running) |
+| `-SkipIdleGate` | Skip the watchdog's *pre-fire* in-flight check (watchdog-only; never forwarded to the harness) |
+| `-Job <name>` | Fire a specific job from the `jobs` map (unknown name → exit 2) |
+| `-ListJobs` | Print the resolved job table + schedule, exit 0 |
+| `-RunScheduled` | Force the scheduled path once now (requires `schedule.enabled`) |
+
+## Harness flags
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `-TrainScript <path>` | `''` | Training script to run during the swap (required unless `-SkipTrain`/`-DryRun`) |
+| `-TrainArgs` | `@()` | Args for the training script (array or whitespace string; quoted tokens with spaces are preserved) |
+| `-TimeoutSec` | `900` | Hard timeout; the job is killed if exceeded |
+| `-Job <name>` | `''` | Report label only (the watchdog resolves the actual job) |
+| `-BasaltBase <url>` | `http://127.0.0.1:8083` | Inference server base URL |
+| `-IdleWaitSec` | `120` | Max seconds to wait for in-flight requests to drain before giving up |
+| `-ReportPath <file>` | auto | Report file path (default `reports/harness-report-<ts>.json`) |
+| `-SkipTrain` | off | Skip the training step (still unload → reload → health → probe) |
+| `-DryRun` | off | Print the 7-step plan and exit 0; changes nothing |
+| `-SkipProbe` | off | Skip the post-reload completion probe |
+| `-ProbePrompt` | pong prompt | Override the probe prompt |
+| `-ProbeTimeoutSec` | `90` | Probe request timeout |
+| `-ProbeMaxTokens` | `32` | Probe completion size |
+| `-ListJobs` | off | Stub: prints guidance and exits 2 (job listing lives in the watchdog) |
 
 ## Safety contract
 
 - **Bounded training.** The job gets a hard timeout and is killed if it runs long.
 - **Never a silent "server is back."** After reload, the server must pass
-  repeated health checks (`/health` clean for several consecutive polls) before
-  the harness reports success.
-- **`finally`-block always reports.** Every run writes a JSON report; the harness
-  exits non-zero on any error. Exit 0 means: no errors AND health verified.
+  repeated health checks (`/health` clean for several consecutive polls) *and*
+  answer a real completion probe before the harness reports success.
+- **Always reports, always honest.** A script-scope error trap catches any
+  unexpected failure: the error message is recorded in the report, the trend
+  ledger gets the failed run, and the harness exits non-zero. Exit 0 means:
+  no errors AND health verified AND probe answered.
+- **Preflight before any side effect.** Train-script existence, python
+  availability, server reachability and loadability are checked *before* the
+  lock is taken and before anything is unloaded — a preflight failure never
+  touches the server.
 - **Idle gate.** Unload only happens when `/v1/status` reports no in-flight
-  requests. If requests keep arriving, the harness aborts safely (model stays
-  loaded) rather than yanking it mid-request.
+  requests (`activity.in_flight`). If requests keep arriving, the harness
+  aborts safely (model stays loaded) rather than yanking it mid-request.
+- **409 "busy" is not failure.** `/unload` returning `{"status":"busy"}` is
+  retried until the server goes idle.
 - **Client timeout on `/load` is not failure.** Large models take a while to
   load; the harness keeps polling `/health` until the model reports loaded,
   instead of treating a slow client response as an error.
@@ -120,32 +213,50 @@ always running regardless of directory.
 ## Manual usage
 
 ```powershell
+# List configured jobs
+.\vram-watchdog.ps1 -ListJobs
+
 # Full swap with the smoke job (synthetic, no dataset needed)
-.\harness.ps1
+.\harness.ps1 -TrainScript .\smoke-train.py -TimeoutSec 600
 
-# Full swap with the example detector job
+# Full swap with the example detector job (dataset root comes from the environment)
 $env:VRAM_SWAP_DATASET_ROOT = 'C:\path\to\dataset'
-.\harness.ps1 -TrainScript detector-train.py -TrainArgs @('report.json','--epochs','5') -TimeoutSec 600
+.\harness.ps1 -Job detector -TrainScript .\detector-train.py -TrainArgs '--epochs 5' -TimeoutSec 600
 
-# Dry run (validate everything, change nothing)
-.\harness.ps1 -DryRun
+# Dry run (print the plan, change nothing)
+.\harness.ps1 -TrainScript .\smoke-train.py -DryRun
 
-# One watchdog scan without firing (exit 0 = below trigger / busy, 1 = fired, 2 = config error)
-.\vram-watchdog.ps1 -ScanOnce
+# One watchdog scan without firing (bypasses the single-instance lock)
+.\vram-watchdog.ps1 -ScanOnce -DryRun
+
+# Force the daily scheduled job once, right now
+.\vram-watchdog.ps1 -RunScheduled
 ```
+
+### Environment variables
+
+| Variable | Meaning |
+|---|---|
+| `VRAM_SWAP_DATASET_ROOT` | Dataset root for training jobs that need one (e.g. `detector-train.py` reads `<root>/manifest.json`). Set it as a *user* environment variable so logon-started processes inherit it. |
 
 Exit codes:
 
-- `harness.ps1` — 0 = success (no errors, health verified); non-zero = failure
-- `vram-watchdog.ps1 -ScanOnce` — 0 = skipped (below trigger or busy), 1 = fired, 2 = config error
+- `harness.ps1` — 0 = success (no errors, health verified, probe answered); non-zero = failure
+- `vram-watchdog.ps1` — 0 = normal (loop, skipped scan, `-ListJobs`, successful fire); 2 = config/job error
 - `arm-vram-watchdog.ps1` — 0 = armed (already-armed is also 0)
 
-## Reports
+## Reports & trend ledger
 
 Every harness run writes `reports/harness-report-<timestamp>.json` containing
-VRAM before/after, unload verification, training exit code and duration, reload
-timing, health-check rounds, and any errors. Runs are appended to
-`reports/harness-run.log`.
+preflight results, VRAM before/after, unload verification, training exit code
+and duration, reload timing, health-check rounds, probe result, and any errors.
+
+Each run (including dry runs and failed runs) also appends one JSON line to
+`reports/trends.jsonl`: timestamp, job, train skipped/exit/elapsed, total
+duration, health/probe status, error, and any training metrics harvested from
+the job's report. Useful for `Get-Content trends.jsonl | ConvertFrom-Json |
+...` trend analysis. Per-run lines are also appended to `harness-run.log`
+(next to the script).
 
 ## License
 

@@ -1,13 +1,34 @@
 {
-  "enabled": true,
   "trigger_mib": 14400,
   "poll_sec": 60,
-  "cooldown_min": 10,
-  "idle_wait_sec": 120,
-  "basalt_base": "http://127.0.0.1:8083",
-  "train_script": "smoke-train.py",
-  "train_args": "",
-  "timeout_sec": 1800,
-  "harness_passthrough": "",
-  "note": "Copy to watchdog-config.json and edit. train_script may be relative (resolved against the harness folder) or absolute. train_args is split on whitespace and passed through to the training script. trigger_mib is the VRAM-used threshold (MiB) that fires a swap; cooldown_min is the minimum minutes between fires."
+  "trigger_cooldown_min": 10,
+  "base_url": "http://127.0.0.1:8083",
+  "train_timeout_sec": 1800,
+
+  "jobs": {
+    "smoke": {
+      "train_script": "smoke-train.py",
+      "train_args": "",
+      "timeout_sec": 600
+    },
+    "detector": {
+      "train_script": "detector-train.py",
+      "train_args": "--epochs 12 --batch 128",
+      "timeout_sec": 3600
+    }
+  },
+  "default_job": "detector",
+
+  "schedule": {
+    "enabled": false,
+    "time": "02:30",
+    "job": "detector"
+  },
+
+  "probe_enabled": true,
+  "probe_prompt": "Reply with the single word: pong",
+  "probe_timeout_sec": 90,
+  "probe_max_tokens": 32,
+
+  "note": "Copy to watchdog-config.json and edit. Jobs map: each entry has train_script (relative paths resolve against the harness folder), train_args (whitespace-split, passed through to the script), optional per-job timeout_sec (falls back to train_timeout_sec). default_job names the job used when the watchdog fires on VRAM pressure; schedule.job names the job for timed fires. If NO jobs map is present, the watchdog falls back to legacy top-level train_script/train_args/train_timeout_sec keys with job name 'default'. schedule fires the harness at the configured HH:mm (once per day, independent of VRAM pressure) when enabled. probe_* control the post-reload inference probe passed to harness.ps1; probe_enabled=false passes -SkipProbe."
 }

@@ -6,8 +6,8 @@
     Polls GPU VRAM usage. Whenever usage is at/above the configured trigger
     and the cooldown has elapsed, it launches harness.ps1, which owns the
     full swap lifecycle (idle-gate -> unload -> train -> reload -> health ->
-    report). The watchdog itself never unloads or trains; it only detects and
-    triggers, then records the outcome in watchdog-state.json.
+    probe -> report). The watchdog itself never unloads or trains; it only
+    detects and triggers, then records the outcome in watchdog-state.json.
 
     This is what makes the harness "recalled globally whenever a local model
     is used for inference, even from a different directory": a scheduled task
@@ -19,363 +19,393 @@
         watchdog only pre-checks in_flight so it does not spawn a harness
         that would immediately abort. -SkipIdleGate bypasses the pre-check
         (testing / manual fire); the harness still gates on its own.
-      - Single instance: watchdog.lock (this script) + harness.lock (harness).
-      - Cooldown: at least cooldown_min between two fires, tracked in state.
-      - All control endpoints are unauthenticated and reachable from any
-        directory, so no cwd assumptions are made anywhere.
-
-.PARAMETER ScanOnce
-    Run a single scan (and possible fire), then exit. For scheduled tasks,
-    cron-style triggers, and testing. Without this, the script loops every
-    poll_sec.
+      - Single instance: watchdog.lock (this script) + harness.lock
+        (harness.ps1). A second watchdog exits immediately; -ScanOnce bypasses
+        the lock so it can probe a running system safely.
+      - Cooldown: state.last_trigger. A failed run does NOT clear the
+        cooldown; the next attempt waits trigger_cooldown_min from the last
+        attempt.
+      - Jobs: config "jobs" maps job names to {train_script, train_args,
+        timeout_sec}; "default_job" picks the job used when firing without
+        -Job. Legacy top-level train_script/train_args/timeout_sec keys still
+        work when no jobs map exists.
+      - Schedule: config "schedule" {enabled, time "HH:mm", job} fires the
+        harness at/after that time once per day (state.last_scheduled_run),
+        regardless of VRAM pressure. The harness idle gate still applies.
+      - TrainArgs is passed to the harness as ONE whitespace-joined string:
+        PowerShell -File argument binding otherwise splits stray tokens into
+        subsequent harness parameters (silent misbinding).
 
 .PARAMETER ConfigPath
-    Path to watchdog-config.json. Default: watchdog-config.json beside this
-    script.
+    Path to watchdog-config.json. Defaults to watchdog-config.json next to
+    this script; falls back to watchdog-config.example.json (with a warning)
+    when the default is missing. An EXPLICIT -ConfigPath that is missing is a
+    hard error (exit 2).
+
+.PARAMETER DryRun
+    Do not launch the harness; log the decision only. Also forces the
+    in-flight pre-check to be reported. Safe for repeated verification.
+
+.PARAMETER ScanOnce
+    Run one scan iteration and exit (no loop). Bypasses the single-instance
+    lock so it can be used while the watchdog service is running.
 
 .PARAMETER SkipIdleGate
-    Bypass the in_flight pre-check before firing. The harness still runs its
-    own idle gate, so this only affects whether the watchdog spawns the
-    harness while the server is busy.
+    Do not pre-check /v1/status for in-flight requests before firing. The
+    harness STILL applies its own idle gate. Intended for testing.
+
+.PARAMETER Job
+    Fire a specific job from the config "jobs" map (manual/testing).
+
+.PARAMETER ListJobs
+    Print the configured jobs and exit.
+
+.PARAMETER RunScheduled
+    Force the scheduled-training path once (uses config "schedule"; ignores
+    the VRAM trigger and cooldown). Intended for testing.
 
 .EXAMPLE
-    powershell -NoProfile -ExecutionPolicy Bypass -File .\vram-watchdog.ps1 -ScanOnce
+    powershell -NoProfile -ExecutionPolicy Bypass -File vram-watchdog.ps1
+    (long-running poll loop; this is what arm-vram-watchdog.ps1 registers)
 
 .EXAMPLE
-    powershell -NoProfile -ExecutionPolicy Bypass -File .\vram-watchdog.ps1
+    powershell -NoProfile -ExecutionPolicy Bypass -File vram-watchdog.ps1 -ScanOnce
+    (single probe; safe while running)
+
+.EXAMPLE
+    powershell -NoProfile -ExecutionPolicy Bypass -File vram-watchdog.ps1 -ListJobs
+    (print job registry)
+
+.EXAMPLE
+    powershell -NoProfile -ExecutionPolicy Bypass -File vram-watchdog.ps1 -RunScheduled
+    (force today's scheduled run now)
+
+.NOTES
+    Part of the VRAM-swap harness. Companion files: harness.ps1 (the swap),
+    watchdog-config.example.json (config schema), arm-vram-watchdog.ps1
+    (idempotent re-arm), verify-syntax.ps1 (parse checks).
 #>
 [CmdletBinding()]
 param(
+    [string]$ConfigPath,
+    [switch]$DryRun,
     [switch]$ScanOnce,
-    [string]$ConfigPath = '',
-    [switch]$SkipIdleGate
+    [switch]$SkipIdleGate,
+    [string]$Job,
+    [switch]$ListJobs,
+    [switch]$RunScheduled
 )
 
 $ErrorActionPreference = 'Stop'
 
-# NOTE: resolve $PSScriptRoot-dependent defaults in the body, not in param
-# defaults (PS 5.1 + [CmdletBinding()] evaluates defaults before $PSScriptRoot).
-if (-not $ConfigPath) { $ConfigPath = Join-Path $PSScriptRoot 'watchdog-config.json' }
-$HarnessPath = Join-Path $PSScriptRoot 'harness.ps1'
-$StatePath   = Join-Path $PSScriptRoot 'watchdog-state.json'
-$LogFile     = Join-Path $PSScriptRoot 'watchdog.log'
-$LockFile    = Join-Path $PSScriptRoot 'watchdog.lock'
-
-# ------------------------------------------------------------ helpers -------
-function Write-WLog {
-    param([string]$Message, [string]$Level = 'INFO')
-    $line = "[{0}] [{1}] {2}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Level, $Message
-    Write-Host $line
-    try { Add-Content -Path $LogFile -Value $line -Encoding UTF8 } catch {}
+# --- config path resolution --------------------------------------------------
+$defaultCfg = Join-Path $PSScriptRoot 'watchdog-config.json'
+if (-not $ConfigPath) {
+    if (Test-Path -LiteralPath $defaultCfg) {
+        $ConfigPath = $defaultCfg
+    } else {
+        $ConfigPath = Join-Path $PSScriptRoot 'watchdog-config.example.json'
+        Write-Warning "Default watchdog-config.json not found; using $ConfigPath (edit and re-run arm-vram-watchdog.ps1 to make it yours)."
+    }
+} elseif (-not (Test-Path -LiteralPath $ConfigPath)) {
+    Write-Error "ConfigPath not found: $ConfigPath"
+    exit 2
 }
 
+$Config = Get-Content -LiteralPath $ConfigPath -Raw -ErrorAction Stop | ConvertFrom-Json
+$BaseUrl      = if ($Config.base_url)     { $Config.base_url }     else { 'http://127.0.0.1:8083' }
+$TriggerMiB   = if ($Config.trigger_mib)  { [double]$Config.trigger_mib }  else { 15360 }
+$CooldownMin  = if ($Config.trigger_cooldown_min) { [int]$Config.trigger_cooldown_min } else { 90 }
+$PollSec      = if ($Config.poll_sec)     { [int]$Config.poll_sec } else { 60 }
+$HarnessPath  = if ($Config.harness_path) { $Config.harness_path }  else { Join-Path $PSScriptRoot 'harness.ps1' }
+$TrainTimeout = if ($Config.train_timeout_sec) { [int]$Config.train_timeout_sec } else { 7200 }
+$StatePath    = if ($Config.state_path)   { $Config.state_path }    else { Join-Path $PSScriptRoot 'watchdog-state.json' }
+
+# --- probe settings (passed through to harness.ps1) ---------------------------
+$ProbeEnabled      = if ($null -ne $Config.probe_enabled)      { [bool]$Config.probe_enabled }      else { $true }
+$ProbePrompt       = if ($Config.probe_prompt)                 { $Config.probe_prompt }             else { 'Reply with the single word: pong' }
+$ProbeTimeoutSec   = if ($Config.probe_timeout_sec)            { [int]$Config.probe_timeout_sec }   else { 90 }
+$ProbeMaxTokens    = if ($Config.probe_max_tokens)             { [int]$Config.probe_max_tokens }    else { 32 }
+
+# --- schedule ------------------------------------------------------------------
+$Schedule = $null
+if ($Config.schedule) {
+    $Schedule = [pscustomobject]@{
+        Enabled = [bool]$Config.schedule.enabled
+        Time    = "$($Config.schedule.time)"
+        Job     = "$($Config.schedule.job)"
+    }
+}
+
+# --- job resolution --------------------------------------------------------------
+# Returns a spec hashtable: Name, TrainScript, TrainArgs (joined string),
+# TimeoutSec. $null when a NAMED job is unknown; legacy fallback keeps old
+# configs working when no "jobs" map exists.
+function Resolve-JobSpec {
+    param([object]$Cfg, [string]$Name)
+
+    $jobsMap = $Cfg.jobs
+    if ($jobsMap) {
+        if ($Name) {
+            $prop = $jobsMap.PSObject.Properties[$Name]
+            if (-not $prop) { return $null }
+            $j = $prop.Value
+            return @{
+                Name        = $Name
+                TrainScript = "$($j.train_script)"
+                TrainArgs   = (@($j.train_args) -join ' ').Trim()
+                TimeoutSec  = if ($j.timeout_sec) { [int]$j.timeout_sec } else { $TrainTimeout }
+            }
+        }
+        if ($Cfg.default_job) {
+            return Resolve-JobSpec -Cfg $Cfg -Name "$($Cfg.default_job)"
+        }
+        # jobs map exists but no default_job and no name: first job wins
+        $first = $jobsMap.PSObject.Properties | Select-Object -First 1
+        if ($first) { return Resolve-JobSpec -Cfg $Cfg -Name $first.Name }
+        return $null
+    }
+
+    # legacy top-level keys
+    $script = if ($Cfg.train_script) { "$($Cfg.train_script)" } else { '' }
+    if (-not $script) { return $null }
+    return @{
+        Name        = if ($Name) { $Name } else { 'default' }
+        TrainScript = $script
+        TrainArgs   = (@($Cfg.train_args) -join ' ').Trim()
+        TimeoutSec  = $TrainTimeout
+    }
+}
+
+# --- -ListJobs -----------------------------------------------------------------
+if ($ListJobs) {
+    Write-Host "Config: $ConfigPath"
+    $jobsMap = $Config.jobs
+    if ($jobsMap) {
+        $props = $jobsMap.PSObject.Properties
+        Write-Host ("Jobs ({0}):" -f $props.Count)
+        foreach ($p in $props) {
+            $j = $p.Value
+            $dflt = if ($Config.default_job -eq $p.Name) { '  [default]' } else { '' }
+            Write-Host ("  {0,-12} script={1} timeout={2}s args='{3}'{4}" -f `
+                $p.Name, $j.train_script, $(if ($j.timeout_sec) { $j.timeout_sec } else { $TrainTimeout }), `
+                (@($j.train_args) -join ' '), $dflt)
+        }
+    } else {
+        Write-Host 'Jobs: (none configured; using legacy top-level train_script/train_args)'
+        Write-Host ("  default       script={0} timeout={1}s args='{2}'" -f `
+            $Config.train_script, $TrainTimeout, (@($Config.train_args) -join ' '))
+    }
+    if ($Schedule) {
+        Write-Host ("Schedule: {0} at {1} (job: {2})" -f `
+            $(if ($Schedule.Enabled) { 'enabled' } else { 'disabled' }), $Schedule.Time, $Schedule.Job)
+    } else {
+        Write-Host 'Schedule: (not configured)'
+    }
+    exit 0
+}
+
+# --- single-instance lock (ScanOnce bypasses) ------------------------------------
+$LockPath = Join-Path $PSScriptRoot 'watchdog.lock'
+if (-not $ScanOnce) {
+    if (Test-Path -LiteralPath $LockPath) {
+        $lockPid = (Get-Content -LiteralPath $LockPath -Raw).Trim()
+        $alive = $false
+        if ($lockPid -match '^\d+$') {
+            $alive = [bool](Get-Process -Id ([int]$lockPid) -ErrorAction SilentlyContinue)
+        }
+        if ($alive) {
+            Write-Host "watchdog already running (PID $lockPid); exiting."
+            exit 0
+        }
+        Write-Host "Removing stale watchdog.lock (PID $lockPid not running)."
+        Remove-Item -LiteralPath $LockPath -Force -ErrorAction SilentlyContinue
+    }
+    Set-Content -LiteralPath $LockPath -Value $PID -Encoding ascii
+}
+
+# --- state ------------------------------------------------------------------------
+function Get-State {
+    if (Test-Path -LiteralPath $StatePath) {
+        try { return Get-Content -LiteralPath $StatePath -Raw -ErrorAction Stop | ConvertFrom-Json }
+        catch { return $null }
+    }
+    return $null
+}
+function Save-State($obj) {
+    $obj | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $StatePath -Encoding utf8
+}
+
+# --- helpers ----------------------------------------------------------------------
 function Get-VramUsedMiB {
     try {
         $out = & nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits 2>$null
-        return [int]($out | Select-Object -First 1)
-    } catch { return -1 }
+        if ($LASTEXITCODE -eq 0 -and $out) { return [double](($out | Select-Object -First 1).Trim()) }
+    } catch { }
+    return -1.0
 }
 
 function Get-InFlight {
-    param([string]$BasaltBase)
+    # Returns in-flight request count (busy+queued) or -1 when status is unavailable.
     try {
-        $s = Invoke-RestMethod -Uri "$BasaltBase/v1/status" -TimeoutSec 10
-        if ($null -ne $s.activity -and $null -ne $s.activity.in_flight) { return [int]$s.activity.in_flight }
-        return $null
-    } catch { return $null }
+        $s = Invoke-RestMethod -Uri "$BaseUrl/v1/status" -TimeoutSec 5 -ErrorAction Stop
+        if ($s.activity) { return [int]($s.activity.busy) + [int]($s.activity.queued) }
+    } catch { }
+    return -1
 }
 
-function Test-ProcessAlive {
-    param([int]$ProcessId)
-    if ($ProcessId -le 0) { return $false }
-    try { return ($null -ne (Get-Process -Id $ProcessId -ErrorAction Stop)) } catch { return $false }
-}
+function Invoke-Fire {
+    param([string]$Tag, [hashtable]$Spec)
 
-# ------------------------------------------------------- state + lock -------
-function Read-State {
-    # Always return a plain hashtable: ConvertFrom-Json yields PSCustomObject,
-    # whose keys cannot be mutated uniformly; normalize on read.
-    if (-not (Test-Path $StatePath)) { return @{} }
-    try {
-        $raw = Get-Content $StatePath -Raw
-        if (-not $raw.Trim()) { return @{} }
-        $obj = $raw | ConvertFrom-Json
-        $h = @{}
-        foreach ($p in $obj.PSObject.Properties) { $h[$p.Name] = $p.Value }
-        return $h
-    } catch { return @{} }
-}
+    $ts = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
+    Write-Host ("[{0}] FIRE ({1}): vram={2} MiB >= {3} MiB; launching harness.ps1" -f $ts, $Tag, [math]::Round($Vram,0), $TriggerMiB)
 
-function Write-State {
-    param([hashtable]$State)
-    try { $State | ConvertTo-Json -Depth 5 | Set-Content -Path $StatePath -Encoding UTF8 }
-    catch { Write-WLog "Failed to write state: $_" 'ERROR' }
-}
-
-function Enter-WatchdogLock {
-    if (Test-Path $LockFile) {
-        $owner = 0
-        try { $owner = [int](Get-Content $LockFile -Raw).Trim() } catch {}
-        if (Test-ProcessAlive $owner) {
-            Write-WLog "Another watchdog (PID $owner) is already running." 'WARN'
-            return $false
-        }
-        Write-WLog "Removing stale watchdog lock (PID $owner dead)." 'WARN'
-        Remove-Item $LockFile -Force -ErrorAction SilentlyContinue
+    if ($DryRun) {
+        Write-Host ("[{0}] DryRun: would launch harness.ps1 (job={1}, probe={2}, timeout={3}s)" -f $ts, $Spec.Name, $ProbeEnabled, $Spec.TimeoutSec)
+        return $true
     }
-    try { Set-Content -Path $LockFile -Value $PID -Encoding ASCII; return $true }
-    catch { Write-WLog "Failed to create watchdog lock: $_" 'ERROR'; return $false }
+
+    # TrainArgs passed as ONE joined string: -File arg binding would otherwise
+    # split stray tokens into subsequent harness parameters (silent misbinding).
+    # Note: -SkipIdleGate is watchdog-only (skips the pre-check above). The
+    # harness ALWAYS applies its own idle gate (-IdleWaitSec); it has no such
+    # switch and must not be passed one.
+    $fireArgs = @(
+        '-NoProfile','-ExecutionPolicy','Bypass','-File', $HarnessPath,
+        '-BasaltBase', $BaseUrl,
+        '-Job', $Spec.Name,
+        '-TrainScript', $Spec.TrainScript,
+        '-TimeoutSec', $Spec.TimeoutSec
+    )
+    if ($Spec.TrainArgs) {
+        $fireArgs += '-TrainArgs'
+        $fireArgs += $Spec.TrainArgs
+    }
+    if (-not $ProbeEnabled)                    { $fireArgs += '-SkipProbe' }
+    if ($ProbePrompt)                          { $fireArgs += @('-ProbePrompt', $ProbePrompt) }
+    if ($ProbeTimeoutSec)                      { $fireArgs += @('-ProbeTimeoutSec', $ProbeTimeoutSec) }
+    if ($ProbeMaxTokens)                       { $fireArgs += @('-ProbeMaxTokens', $ProbeMaxTokens) }
+
+    $p = Start-Process -FilePath 'powershell.exe' -ArgumentList $fireArgs -PassThru -WindowStyle Hidden
+    # Cap the wait: harness bounds training itself; 2h covers even the largest jobs.
+    if (-not $p.WaitForExit(7200000)) {
+        Write-Host ("[{0}] harness exceeded 2h; killing PID {1}" -f $ts, $p.Id)
+        try { $p.Kill() } catch { }
+    }
+    $harnessExit = try { $p.ExitCode } catch { $null }
+    if ($null -eq $harnessExit) { $harnessExit = -1 }
+    Write-Host ("[{0}] harness.ps1 exited with code {1}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $harnessExit)
+    return ($harnessExit -eq 0)
 }
 
-function Exit-WatchdogLock {
-    try {
-        if (Test-Path $LockFile) {
-            $owner = 0
-            try { $owner = [int](Get-Content $LockFile -Raw).Trim() } catch {}
-            if ($owner -eq $PID) { Remove-Item $LockFile -Force -ErrorAction SilentlyContinue }
-        }
-    } catch {}
-}
-
-# ----------------------------------------------------------- config ---------
-if (-not (Test-Path $ConfigPath)) {
-    # Fall back to the bundled example config when the local config is missing
-    # (only when using the default path, so an explicit -ConfigPath still errors).
-    $examplePath = Join-Path $PSScriptRoot 'watchdog-config.example.json'
-    if ((Test-Path $examplePath) -and ($ConfigPath -eq (Join-Path $PSScriptRoot 'watchdog-config.json'))) {
-        Write-WLog "Config not found: $ConfigPath - using example config." 'WARN'
-        $ConfigPath = $examplePath
-    } else {
-        Write-WLog "Config not found: $ConfigPath" 'ERROR'
+# --- -RunScheduled: force the scheduled path once ----------------------------------
+if ($RunScheduled) {
+    if (-not $Schedule -or -not $Schedule.Enabled) {
+        Write-Error 'No schedule configured/enabled in config.'
         exit 2
     }
+    $spec = Resolve-JobSpec -Cfg $Config -Name $Schedule.Job
+    if (-not $spec) {
+        Write-Error "Scheduled job '$($Schedule.Job)' not found in config jobs map."
+        exit 2
+    }
+    $Vram = Get-VramUsedMiB
+    $ok = Invoke-Fire -Tag 'scheduled' -Spec $spec
+    $st = Get-State
+    if (-not $st) { $st = [pscustomobject]@{ last_trigger = $null; last_result = $null; last_scheduled_run = $null } }
+    $st | Add-Member -NotePropertyName last_scheduled_run -NotePropertyValue (Get-Date -Format 'yyyy-MM-dd') -Force
+    Save-State $st
+    Write-Host ("Scheduled run {0} (job {1})." -f $(if ($ok) { 'succeeded' } else { 'FAILED' }), $spec.Name)
+    exit $(if ($ok) { 0 } else { 1 })
 }
-try { $cfg = Get-Content $ConfigPath -Raw | ConvertFrom-Json }
-catch { Write-WLog "Config parse error: $($_.Exception.Message)" 'ERROR'; exit 2 }
 
-function Get-CfgInt { param($Cfg, [string]$Name, $Default)
-    if ($Cfg.PSObject.Properties[$Name]) { try { return [int]$Cfg.$Name } catch { return $Default } }
-    return $Default
-}
-function Get-CfgStr { param($Cfg, [string]$Name, $Default)
-    if ($Cfg.PSObject.Properties[$Name] -and "$($Cfg.$Name)" -ne '') { return [string]$Cfg.$Name }
-    return $Default
-}
+# --- main loop -----------------------------------------------------------------------
+Write-Host ("watchdog: base={0} trigger>={1} MiB cooldown={2}min poll={3}s harness={4} dry={5} skipIdleGate={6} job={7}" -f `
+    $BaseUrl, $TriggerMiB, $CooldownMin, $PollSec, $HarnessPath, $DryRun, $SkipIdleGate, $(if ($Job) { $Job } else { '(default)' }))
 
-$enabled       = if ($cfg.PSObject.Properties['enabled']) { [bool]$cfg.enabled } else { $true }
-$trigger_mib   = Get-CfgInt $cfg 'trigger_mib'   14400
-$poll_sec      = Get-CfgInt $cfg 'poll_sec'      60
-$cooldown_min  = Get-CfgInt $cfg 'cooldown_min'  10
-$idle_wait_sec = Get-CfgInt $cfg 'idle_wait_sec' 120
-$basalt_base   = Get-CfgStr $cfg 'basalt_base'   'http://127.0.0.1:8083'
-$passthrough   = Get-CfgStr $cfg 'harness_passthrough' ''
-
-if ($poll_sec -lt 1) { $poll_sec = 1 }
-
-# --------------------------------------------------------- idle gate --------
-function Wait-IdlePreCheck {
-    # Pre-check so we do not spawn a harness that immediately aborts.
-    # idle_wait_sec == 0  -> fail fast: skip unless already idle/unknown.
-    # idle_wait_sec >  0  -> poll up to that many seconds.
-    $deadline = (Get-Date).AddSeconds($idle_wait_sec)
+try {
     while ($true) {
-        $n = Get-InFlight -BasaltBase $basalt_base
-        if ($null -eq $n) { Write-WLog 'Basalt unreachable for idle pre-check; firing anyway.' 'WARN'; return $true }
-        if ($n -eq 0) { return $true }
-        if ($idle_wait_sec -le 0) { return $false }
-        if ((Get-Date) -ge $deadline) { return $false }
-        Start-Sleep -Seconds 3
-    }
-}
+        $Vram = Get-VramUsedMiB
+        if ($Vram -lt 0) {
+            Write-Host "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') nvidia-smi failed; retrying in ${PollSec}s"
+        } else {
+            $st = Get-State
+            $lastTrigger = if ($st -and $st.last_trigger) { [datetime]$st.last_trigger } else { $null }
+            $cooldownOk = (-not $lastTrigger) -or ((Get-Date) -ge $lastTrigger.AddMinutes($CooldownMin))
 
-# ----------------------------------------------------------- fire -----------
-function Invoke-Fire {
-    if (-not (Test-Path $HarnessPath)) {
-        Write-WLog "Harness not found: $HarnessPath" 'ERROR'
-        return -1
-    }
-    $hArgs = @('-NoProfile','-ExecutionPolicy','Bypass','-File', $HarnessPath, '-IdleWaitSec', [string]$idle_wait_sec)
-    if ($cfg.PSObject.Properties['basalt_base'] -and "$($cfg.basalt_base)" -ne '') {
-        $hArgs += @('-BasaltBase', [string]$cfg.basalt_base)
-    }
-    if ($cfg.PSObject.Properties['train_script'] -and "$($cfg.train_script)" -ne '') {
-        $ts = [string]$cfg.train_script
-        # Relative paths resolve against the watchdog's own directory.
-        if (-not [System.IO.Path]::IsPathRooted($ts)) { $ts = Join-Path $PSScriptRoot $ts }
-        $hArgs += @('-TrainScript', $ts)
-    }
-    if ($cfg.PSObject.Properties['train_args'] -and "$($cfg.train_args)" -ne '') {
-        $tArgs = @("$($cfg.train_args)" -split '\s+' | Where-Object { $_ })
-        if ($tArgs) { $hArgs += '-TrainArgs'; $hArgs += $tArgs }
-    }
-    if ($cfg.PSObject.Properties['timeout_sec']) {
-        try { $hArgs += @('-TimeoutSec', [string][int]$cfg.timeout_sec) } catch {}
-    }
-    if ($passthrough) {
-        foreach ($tok in ($passthrough -split '\s+' | Where-Object { $_ })) { $hArgs += $tok }
-    }
+            # --- scheduled training (independent of VRAM pressure) ---
+            $schedDue = $false
+            if ($Schedule -and $Schedule.Enabled -and $Schedule.Time) {
+                $today = Get-Date -Format 'yyyy-MM-dd'
+                $lastSched = if ($st -and $st.last_scheduled_run) { "$($st.last_scheduled_run)" } else { $null }
+                $nowHHmm = (Get-Date).ToString('HH:mm')
+                if ($lastSched -ne $today -and $nowHHmm -ge $Schedule.Time) { $schedDue = $true }
+            }
 
-    # Build a properly quoted argument string for ProcessStartInfo.Arguments.
-    $quotedArgs = foreach ($a in $hArgs) {
-        if ($a -match '[\s"]') { '"' + ($a -replace '"', '\"') + '"' } else { $a }
-    }
-    $argStr = $quotedArgs -join ' '
+            if ($schedDue) {
+                $spec = Resolve-JobSpec -Cfg $Config -Name $Schedule.Job
+                if (-not $spec) {
+                    Write-Host "SCHEDULE ERROR: job '$($Schedule.Job)' not found; marking today attempted to avoid daily spam."
+                    if (-not $st) { $st = [pscustomobject]@{ last_trigger = $null; last_result = $null } }
+                    $st | Add-Member -NotePropertyName last_scheduled_run -NotePropertyValue (Get-Date -Format 'yyyy-MM-dd') -Force
+                    Save-State $st
+                } else {
+                    if (-not $SkipIdleGate) {
+                        $infl = Get-InFlight
+                        if ($infl -gt 0) {
+                            Write-Host ("Schedule due but in_flight={0}; deferring to next poll." -f $infl)
+                            if ($ScanOnce) { break }
+                            Start-Sleep -Seconds $PollSec
+                            continue
+                        }
+                    }
+                    $ok = Invoke-Fire -Tag 'scheduled' -Spec $spec
+                    if (-not $st) { $st = [pscustomobject]@{ last_trigger = $null; last_result = $null } }
+                    $st | Add-Member -NotePropertyName last_scheduled_run -NotePropertyValue (Get-Date -Format 'yyyy-MM-dd') -Force
+                    $st | Add-Member -NotePropertyName last_result -NotePropertyValue $(if ($ok) { 'scheduled_ok' } else { 'scheduled_fail' }) -Force
+                    Save-State $st
+                    if ($ScanOnce) { break }
+                    Start-Sleep -Seconds $PollSec
+                    continue
+                }
+            }
 
-    Write-WLog ("Firing harness: powershell.exe {0}" -f $argStr)
+            if ($Vram -ge $TriggerMiB -and $cooldownOk) {
+                # Pre-check in-flight so we do not spawn a harness that instantly aborts.
+                if (-not $SkipIdleGate) {
+                    $infl = Get-InFlight
+                    if ($infl -gt 0) {
+                        Write-Host ("VRAM at limit but in_flight={0}; deferring to next poll." -f $infl)
+                        if ($ScanOnce) { break }
+                        Start-Sleep -Seconds $PollSec
+                        continue
+                    }
+                }
 
-    # Launch via System.Diagnostics.Process directly. Start-Process -PassThru
-    # returns a Process object whose .ExitCode is unreliable in this environment
-    # (observed empty), which made the watchdog misread a successful harness run
-    # as a failure. Process.Start + WaitForExit returns a trustworthy ExitCode.
-    $psi = New-Object System.Diagnostics.ProcessStartInfo
-    $psi.FileName        = 'powershell.exe'
-    $psi.Arguments       = $argStr
-    $psi.UseShellExecute = $false
-    $psi.CreateNoWindow  = $true
+                # Resolve job: -Job > default_job > legacy top-level
+                $spec = Resolve-JobSpec -Cfg $Config -Name $Job
+                if (-not $spec) {
+                    Write-Error "Job '$Job' not found in config. Use -ListJobs to see available jobs."
+                    exit 2
+                }
 
-    $proc = New-Object System.Diagnostics.Process
-    $proc.StartInfo = $psi
-    try {
-        $null = $proc.Start()
-    } catch {
-        Write-WLog "Failed to launch harness: $($_.Exception.Message)" 'ERROR'
-        return -1
-    }
+                # Record attempt BEFORE firing: failures must not bypass cooldown.
+                if (-not $st) { $st = [pscustomobject]@{ last_trigger = $null; last_result = $null } }
+                $st | Add-Member -NotePropertyName last_trigger -NotePropertyValue (Get-Date) -Force
+                Save-State $st
 
-    # Bounded wait: the harness is itself bounded (TimeoutSec + HealthBudget),
-    # but never trust a child to always exit. Cap at 2h, then kill.
-    $capMs = 2 * 60 * 60 * 1000
-    if (-not $proc.WaitForExit($capMs)) {
-        Write-WLog 'Harness exceeded 2h cap; killing.' 'ERROR'
-        try { $proc.Kill() } catch {}
-        $proc.Dispose()
-        return -1
-    }
-    # Process exited within the cap. A trailing no-arg WaitForExit guarantees the
-    # exit code has been fully retrieved before we read it.
-    try { $proc.WaitForExit() } catch {}
-    $code = $proc.ExitCode
-    $proc.Dispose()
-    if ($null -eq $code) {
-        Write-WLog 'Harness exited but exit code unavailable; treating as failure.' 'WARN'
-        return -1
-    }
-    Write-WLog ("Harness exited with code {0}" -f $code)
-    return $code
-}
+                $ok = Invoke-Fire -Tag 'trigger' -Spec $spec
 
-# ----------------------------------------------------------- scan -----------
-function Invoke-Scan {
-    $vram = Get-VramUsedMiB
-    $now  = Get-Date
-    $state = Read-State
-    $result = @{
-        scan_ts        = $now.ToString('s')
-        vram_used_mib  = $vram
-        trigger_mib    = $trigger_mib
-        action         = 'skip'
-        reason         = ''
-        harness_exit   = $null
-    }
-
-    if (-not $enabled) {
-        $result.action = 'disabled'; $result.reason = 'enabled=false'
-        Write-WLog 'Watchdog disabled (enabled=false).'
-        Write-State $state
-        return $result
-    }
-    if ($vram -lt 0) {
-        $result.action = 'vram_unknown'; $result.reason = 'nvidia-smi query failed'
-        Write-WLog 'nvidia-smi query failed; skipping scan.' 'WARN'
-        Write-State $state
-        return $result
-    }
-
-    Write-WLog ("Scan: VRAM {0} MiB used (trigger {1} MiB)." -f $vram, $trigger_mib)
-    $result.last_vram_used_mib = $vram
-    $result.last_scan = $now.ToString('s')
-
-    if ($vram -lt $trigger_mib) {
-        $result.action = 'below_trigger'; $result.reason = "vram $vram < trigger $trigger_mib"
-        Write-WLog "Below trigger ($vram < $trigger_mib MiB); nothing to do."
-        Write-State $state
-        return $result
-    }
-
-    # cooldown
-    if ($state.ContainsKey('last_trigger') -and "$($state['last_trigger'])" -ne '') {
-        $lt = [datetime]::MinValue
-        if ([datetime]::TryParse([string]$state['last_trigger'], [ref]$lt)) {
-            $elapsedMin = ($now - $lt).TotalMinutes
-            if ($elapsedMin -lt $cooldown_min) {
-                $remain = [math]::Round($cooldown_min - $elapsedMin, 1)
-                $result.action = 'cooldown'; $result.reason = "$remain min remaining"
-                Write-WLog "In cooldown; $remain min until next fire."
-                Write-State $state
-                return $result
+                $st = Get-State
+                $st | Add-Member -NotePropertyName last_result -NotePropertyValue $(if ($ok) { 'ok' } else { 'fail' }) -Force
+                Save-State $st
             }
         }
+        if ($ScanOnce) { break }
+        Start-Sleep -Seconds $PollSec
     }
-
-    # idle pre-check
-    if (-not $SkipIdleGate) {
-        $inFlight = Get-InFlight -BasaltBase $basalt_base
-        $result.in_flight = $inFlight
-        if (-not (Wait-IdlePreCheck)) {
-            $result.action = 'busy'; $result.reason = "in_flight=$inFlight, idle_wait_sec=$idle_wait_sec"
-            Write-WLog "Server busy (in_flight=$inFlight); skipping this cycle." 'WARN'
-            Write-State $state
-            return $result
-        }
-    }
-
-    # fire
-    $code = Invoke-Fire
-    $result.action = 'fired'
-    $result.harness_exit = $code
-    $result.reason = if ($code -eq 0) { 'harness ok' } else { "harness exit $code" }
-
-    $state['last_trigger']      = $now.ToString('s')
-    $state['last_harness_exit'] = $code
-    $state['last_result']       = $result.action
-    if ($state.ContainsKey('fires_total')) {
-        try { $state['fires_total'] = [int]$state['fires_total'] + 1 } catch { $state['fires_total'] = 1 }
-    } else { $state['fires_total'] = 1 }
-    Write-State $state
-
-    if ($code -eq 0) { Write-WLog 'Fire complete: harness exited 0.' }
-    else { Write-WLog "Fire complete: harness exited $code (see harness report)." 'WARN' }
-    return $result
-}
-
-# ----------------------------------------------------------- main -----------
-Write-WLog '=== watchdog start ==='
-Write-WLog ("Config: {0} | trigger={1} MiB poll={2}s cooldown={3}min idle_wait={4}s passthrough='{5}'" -f `
-    $ConfigPath, $trigger_mib, $poll_sec, $cooldown_min, $idle_wait_sec, $passthrough)
-
-if (-not $ScanOnce) {
-    if (-not (Enter-WatchdogLock)) { exit 0 }
-}
-
-$exitCode = 0
-try {
-    if ($ScanOnce) {
-        $r = Invoke-Scan
-        Write-WLog ("ScanOnce result: action={0} reason={1}" -f $r.action, $r.reason)
-        # ScanOnce exits 0 even on skip/busy; only config/load errors exit non-zero.
-        if ($r.action -eq 'fired' -and $r.harness_exit -ne 0) { $exitCode = 1 }
-    }
-    else {
-        while ($true) {
-            $r = Invoke-Scan
-            Start-Sleep -Seconds $poll_sec
-        }
-    }
-} catch {
-    Write-WLog "FATAL: $($_.Exception.Message)" 'ERROR'
-    $exitCode = 1
 } finally {
-    if (-not $ScanOnce) { Exit-WatchdogLock }
-    Write-WLog ("=== watchdog done exit={0} ===" -f $exitCode)
+    if (-not $ScanOnce -and (Test-Path -LiteralPath $LockPath)) {
+        Remove-Item -LiteralPath $LockPath -Force -ErrorAction SilentlyContinue
+    }
 }
-exit $exitCode
