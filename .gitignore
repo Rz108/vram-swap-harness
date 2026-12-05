@@ -1,0 +1,17 @@
+# Runtime state and generated artifacts
+reports/
+*.log
+*.lock
+watchdog-state.json
+watchdog.log
+detector-report.json
+report*.json
+detector_cnn.pt
+smoke_cnn.pt
+__pycache__/
+*.pyc
+
+# Local-only material
+watchdog-config.json
+server-raw-command.txt
+psr-test2.ps1

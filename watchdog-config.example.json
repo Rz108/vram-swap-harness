@@ -1,0 +1,13 @@
+{
+  "enabled": true,
+  "trigger_mib": 14400,
+  "poll_sec": 60,
+  "cooldown_min": 10,
+  "idle_wait_sec": 120,
+  "basalt_base": "http://127.0.0.1:8083",
+  "train_script": "smoke-train.py",
+  "train_args": "",
+  "timeout_sec": 1800,
+  "harness_passthrough": "",
+  "note": "Copy to watchdog-config.json and edit. train_script may be relative (resolved against the harness folder) or absolute. train_args is split on whitespace and passed through to the training script. trigger_mib is the VRAM-used threshold (MiB) that fires a swap; cooldown_min is the minimum minutes between fires."
+}
