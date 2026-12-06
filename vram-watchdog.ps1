@@ -248,6 +248,19 @@ function Get-State {
 function Save-State($obj) {
     $obj | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $StatePath -Encoding utf8
 }
+function Convert-StateDate($Value) {
+    # PS 5.1 gotcha: ConvertTo-Json serializes [datetime] as
+    # {value,DisplayHint,DateTime}; ConvertFrom-Json then yields a
+    # PSCustomObject that cannot be cast to [datetime] (threw on every
+    # restart after the first fire wrote state). Normalize all stored
+    # shapes -- [datetime], legacy PSCustomObject, ISO string -- to [datetime].
+    if ($null -eq $Value) { return $null }
+    if ($Value -is [datetime]) { return $Value }
+    if ($Value.PSObject -and $Value.PSObject.Properties['DateTime']) {
+        try { return [datetime]$Value.DateTime } catch { return $null }
+    }
+    try { return [datetime]::Parse("$Value") } catch { return $null }
+}
 
 # --- helpers ----------------------------------------------------------------------
 function Get-VramUsedMiB {
@@ -356,7 +369,7 @@ try {
             Write-WatchDogLog "nvidia-smi failed; retrying in ${PollSec}s"
         } else {
             $st = Get-State
-            $lastTrigger = if ($st -and $st.last_trigger) { [datetime]$st.last_trigger } else { $null }
+            $lastTrigger = if ($st) { Convert-StateDate $st.last_trigger } else { $null }
             $cooldownOk = (-not $lastTrigger) -or ((Get-Date) -ge $lastTrigger.AddMinutes($CooldownMin))
 
             # --- scheduled training (independent of VRAM pressure) ---
@@ -417,12 +430,13 @@ try {
 
                 # Record attempt BEFORE firing: failures must not bypass cooldown.
                 if (-not $st) { $st = [pscustomobject]@{ last_trigger = $null; last_result = $null } }
-                $st | Add-Member -NotePropertyName last_trigger -NotePropertyValue (Get-Date) -Force
+                $st | Add-Member -NotePropertyName last_trigger -NotePropertyValue ((Get-Date).ToString('s')) -Force
                 Save-State $st
 
                 $ok = Invoke-Fire -Tag 'trigger' -Spec $spec
 
                 $st = Get-State
+                if (-not $st) { $st = [pscustomobject]@{ last_trigger = $null } }
                 $st | Add-Member -NotePropertyName last_result -NotePropertyValue $(if ($ok) { 'ok' } else { 'fail' }) -Force
                 Save-State $st
             }
