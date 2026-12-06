@@ -177,30 +177,43 @@ function Resolve-JobSpec {
     }
 }
 
+# --- logging ---------------------------------------------------------------------
+# Watchdog events are teed to watchdog.log so the invisible-window fire path
+# (logon VBS launches the loop with no console) still leaves a forensic trace.
+# Write-WatchDogLog never throws: logging must not kill the loop.
+$WatchDogLogPath = Join-Path $PSScriptRoot 'watchdog.log'
+function Write-WatchDogLog([string]$Message, [string]$Color = 'Gray') {
+    try {
+        $ts = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
+        Add-Content -LiteralPath $WatchDogLogPath -Value ("[$ts] $Message") -Encoding UTF8
+    } catch { }
+    Write-Host $Message -ForegroundColor $Color
+}
+
 # --- -ListJobs -----------------------------------------------------------------
 if ($ListJobs) {
-    Write-Host "Config: $ConfigPath"
+    Write-WatchDogLog "Config: $ConfigPath"
     $jobsMap = $Config.jobs
     if ($jobsMap) {
         $props = $jobsMap.PSObject.Properties
-        Write-Host ("Jobs ({0}):" -f $props.Count)
+        Write-WatchDogLog ("Jobs ({0}):" -f $props.Count)
         foreach ($p in $props) {
             $j = $p.Value
             $dflt = if ($Config.default_job -eq $p.Name) { '  [default]' } else { '' }
-            Write-Host ("  {0,-12} script={1} timeout={2}s args='{3}'{4}" -f `
+            Write-WatchDogLog ("  {0,-12} script={1} timeout={2}s args='{3}'{4}" -f `
                 $p.Name, $j.train_script, $(if ($j.timeout_sec) { $j.timeout_sec } else { $TrainTimeout }), `
                 (@($j.train_args) -join ' '), $dflt)
         }
     } else {
-        Write-Host 'Jobs: (none configured; using legacy top-level train_script/train_args)'
-        Write-Host ("  default       script={0} timeout={1}s args='{2}'" -f `
+        Write-WatchDogLog 'Jobs: (none configured; using legacy top-level train_script/train_args)'
+        Write-WatchDogLog ("  default       script={0} timeout={1}s args='{2}'" -f `
             $Config.train_script, $TrainTimeout, (@($Config.train_args) -join ' '))
     }
     if ($Schedule) {
-        Write-Host ("Schedule: {0} at {1} (job: {2})" -f `
+        Write-WatchDogLog ("Schedule: {0} at {1} (job: {2})" -f `
             $(if ($Schedule.Enabled) { 'enabled' } else { 'disabled' }), $Schedule.Time, $Schedule.Job)
     } else {
-        Write-Host 'Schedule: (not configured)'
+        Write-WatchDogLog 'Schedule: (not configured)'
     }
     exit 0
 }
@@ -215,10 +228,10 @@ if (-not $ScanOnce) {
             $alive = [bool](Get-Process -Id ([int]$lockPid) -ErrorAction SilentlyContinue)
         }
         if ($alive) {
-            Write-Host "watchdog already running (PID $lockPid); exiting."
+            Write-WatchDogLog "watchdog already running (PID $lockPid); exiting."
             exit 0
         }
-        Write-Host "Removing stale watchdog.lock (PID $lockPid not running)."
+        Write-WatchDogLog "Removing stale watchdog.lock (PID $lockPid not running)."
         Remove-Item -LiteralPath $LockPath -Force -ErrorAction SilentlyContinue
     }
     Set-Content -LiteralPath $LockPath -Value $PID -Encoding ascii
@@ -254,47 +267,60 @@ function Get-InFlight {
     return -1
 }
 
+function ConvertTo-FireArg {
+    # PS 5.1 gotcha: Start-Process -ArgumentList joins array elements WITHOUT
+    # quoting, so any value containing spaces gets tokenized by the child's
+    # command-line parser (a stray token like 'single' used to bind
+    # positionally to -IdleWaitSec and kill the harness before its body ran).
+    # Values that need it get wrapped in escaped double quotes.
+    param([string]$Value)
+    if ($null -eq $Value) { return '' }
+    if ($Value -match '[\s"]') { return '"' + ($Value -replace '"', '\"') + '"' }
+    return $Value
+}
+
 function Invoke-Fire {
     param([string]$Tag, [hashtable]$Spec)
 
-    $ts = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
-    Write-Host ("[{0}] FIRE ({1}): vram={2} MiB >= {3} MiB; launching harness.ps1" -f $ts, $Tag, [math]::Round($Vram,0), $TriggerMiB)
+    Write-WatchDogLog ("FIRE ({0}): vram={1} MiB >= {2} MiB; launching harness.ps1" -f $Tag, [math]::Round($Vram,0), $TriggerMiB)
 
     if ($DryRun) {
-        Write-Host ("[{0}] DryRun: would launch harness.ps1 (job={1}, probe={2}, timeout={3}s)" -f $ts, $Spec.Name, $ProbeEnabled, $Spec.TimeoutSec)
+        Write-WatchDogLog ("DryRun: would launch harness.ps1 (job={0}, probe={1}, timeout={2}s)" -f $Spec.Name, $ProbeEnabled, $Spec.TimeoutSec)
         return $true
     }
 
     # TrainArgs passed as ONE joined string: -File arg binding would otherwise
     # split stray tokens into subsequent harness parameters (silent misbinding).
+    # Every value goes through ConvertTo-FireArg so multi-word values (probe
+    # prompt, train args) survive Start-Process argument joining as one token.
     # Note: -SkipIdleGate is watchdog-only (skips the pre-check above). The
     # harness ALWAYS applies its own idle gate (-IdleWaitSec); it has no such
     # switch and must not be passed one.
     $fireArgs = @(
-        '-NoProfile','-ExecutionPolicy','Bypass','-File', $HarnessPath,
-        '-BasaltBase', $BaseUrl,
-        '-Job', $Spec.Name,
-        '-TrainScript', $Spec.TrainScript,
-        '-TimeoutSec', $Spec.TimeoutSec
+        '-NoProfile','-ExecutionPolicy','Bypass','-File', (ConvertTo-FireArg $HarnessPath),
+        '-BasaltBase', (ConvertTo-FireArg $BaseUrl),
+        '-Job', (ConvertTo-FireArg $Spec.Name),
+        '-TrainScript', (ConvertTo-FireArg $Spec.TrainScript),
+        '-TimeoutSec', [string]$Spec.TimeoutSec
     )
     if ($Spec.TrainArgs) {
         $fireArgs += '-TrainArgs'
-        $fireArgs += $Spec.TrainArgs
+        $fireArgs += (ConvertTo-FireArg $Spec.TrainArgs)
     }
     if (-not $ProbeEnabled)                    { $fireArgs += '-SkipProbe' }
-    if ($ProbePrompt)                          { $fireArgs += @('-ProbePrompt', $ProbePrompt) }
+    if ($ProbePrompt)                          { $fireArgs += @('-ProbePrompt', (ConvertTo-FireArg $ProbePrompt)) }
     if ($ProbeTimeoutSec)                      { $fireArgs += @('-ProbeTimeoutSec', $ProbeTimeoutSec) }
     if ($ProbeMaxTokens)                       { $fireArgs += @('-ProbeMaxTokens', $ProbeMaxTokens) }
 
     $p = Start-Process -FilePath 'powershell.exe' -ArgumentList $fireArgs -PassThru -WindowStyle Hidden
     # Cap the wait: harness bounds training itself; 2h covers even the largest jobs.
     if (-not $p.WaitForExit(7200000)) {
-        Write-Host ("[{0}] harness exceeded 2h; killing PID {1}" -f $ts, $p.Id)
+        Write-WatchDogLog ("harness exceeded 2h; killing PID {0}" -f $p.Id)
         try { $p.Kill() } catch { }
     }
     $harnessExit = try { $p.ExitCode } catch { $null }
     if ($null -eq $harnessExit) { $harnessExit = -1 }
-    Write-Host ("[{0}] harness.ps1 exited with code {1}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $harnessExit)
+    Write-WatchDogLog ("harness.ps1 exited with code {0}" -f $harnessExit)
     return ($harnessExit -eq 0)
 }
 
@@ -315,19 +341,19 @@ if ($RunScheduled) {
     if (-not $st) { $st = [pscustomobject]@{ last_trigger = $null; last_result = $null; last_scheduled_run = $null } }
     $st | Add-Member -NotePropertyName last_scheduled_run -NotePropertyValue (Get-Date -Format 'yyyy-MM-dd') -Force
     Save-State $st
-    Write-Host ("Scheduled run {0} (job {1})." -f $(if ($ok) { 'succeeded' } else { 'FAILED' }), $spec.Name)
+    Write-WatchDogLog ("Scheduled run {0} (job {1})." -f $(if ($ok) { 'succeeded' } else { 'FAILED' }), $spec.Name)
     exit $(if ($ok) { 0 } else { 1 })
 }
 
 # --- main loop -----------------------------------------------------------------------
-Write-Host ("watchdog: base={0} trigger>={1} MiB cooldown={2}min poll={3}s harness={4} dry={5} skipIdleGate={6} job={7}" -f `
+Write-WatchDogLog ("watchdog: base={0} trigger>={1} MiB cooldown={2}min poll={3}s harness={4} dry={5} skipIdleGate={6} job={7}" -f `
     $BaseUrl, $TriggerMiB, $CooldownMin, $PollSec, $HarnessPath, $DryRun, $SkipIdleGate, $(if ($Job) { $Job } else { '(default)' }))
 
 try {
     while ($true) {
         $Vram = Get-VramUsedMiB
         if ($Vram -lt 0) {
-            Write-Host "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') nvidia-smi failed; retrying in ${PollSec}s"
+            Write-WatchDogLog "nvidia-smi failed; retrying in ${PollSec}s"
         } else {
             $st = Get-State
             $lastTrigger = if ($st -and $st.last_trigger) { [datetime]$st.last_trigger } else { $null }
@@ -345,7 +371,7 @@ try {
             if ($schedDue) {
                 $spec = Resolve-JobSpec -Cfg $Config -Name $Schedule.Job
                 if (-not $spec) {
-                    Write-Host "SCHEDULE ERROR: job '$($Schedule.Job)' not found; marking today attempted to avoid daily spam."
+                    Write-WatchDogLog "SCHEDULE ERROR: job '$($Schedule.Job)' not found; marking today attempted to avoid daily spam."
                     if (-not $st) { $st = [pscustomobject]@{ last_trigger = $null; last_result = $null } }
                     $st | Add-Member -NotePropertyName last_scheduled_run -NotePropertyValue (Get-Date -Format 'yyyy-MM-dd') -Force
                     Save-State $st
@@ -353,7 +379,7 @@ try {
                     if (-not $SkipIdleGate) {
                         $infl = Get-InFlight
                         if ($infl -gt 0) {
-                            Write-Host ("Schedule due but in_flight={0}; deferring to next poll." -f $infl)
+                            Write-WatchDogLog ("Schedule due but in_flight={0}; deferring to next poll." -f $infl)
                             if ($ScanOnce) { break }
                             Start-Sleep -Seconds $PollSec
                             continue
@@ -375,7 +401,7 @@ try {
                 if (-not $SkipIdleGate) {
                     $infl = Get-InFlight
                     if ($infl -gt 0) {
-                        Write-Host ("VRAM at limit but in_flight={0}; deferring to next poll." -f $infl)
+                        Write-WatchDogLog ("VRAM at limit but in_flight={0}; deferring to next poll." -f $infl)
                         if ($ScanOnce) { break }
                         Start-Sleep -Seconds $PollSec
                         continue
