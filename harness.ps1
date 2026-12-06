@@ -17,7 +17,7 @@
       * Training is ALWAYS bounded: killed on timeout, never runs forever.
       * "Server back" is NEVER reported without an actual health check;
         a health failure is a failure, not a success with a note.
-      * The finally-block ALWAYS writes the report and exits non-zero on
+      * The global trap ALWAYS writes the report and exits non-zero on
         any error. Exit 0 only if no error AND health ok.
       * Before unloading, the harness waits for the server to become idle
         (activity.in_flight == 0) so in-flight requests are not disrupted.
@@ -216,6 +216,7 @@ trap {
         # Last resort: never exit 0 silently when reporting itself fails.
         try { Write-Log "Error handling failed: $($_.Exception.Message)" 'ERROR' } catch { }
     }
+    if (Get-Command Release-Lock -ErrorAction SilentlyContinue) { Release-Lock }
     exit $Result.exit_code
 }
 
@@ -319,6 +320,26 @@ function Enter-Lock {
     }
     Set-Content -Path $LockPath -Value $PID -Encoding ASCII
     return $true
+}
+
+function Release-Lock {
+    # Release the single-instance lock. Safety: only delete the lock if its
+    # recorded PID matches OUR PID (guards against PID reuse: if this process
+    # died and its PID was recycled by another powershell, we must NOT delete
+    # that other process's lock). Pre-acquisition exits simply find no match
+    # and do nothing, so calling this unconditionally is safe.
+    if (-not (Test-Path $LockPath)) { return }
+    try {
+        $lockPid = [int](Get-Content $LockPath -Raw -ErrorAction Stop).Trim()
+        if ($lockPid -eq $PID) {
+            Remove-Item $LockPath -Force -ErrorAction SilentlyContinue
+            Write-Log "Lock released (pid $PID)."
+        }
+    } catch {
+        # Lock file unreadable (locked by another writer?) - leave it alone;
+        # Enter-Lock's stale-PID self-heal clears it on the next acquisition.
+        Write-Log "Could not release lock: $($_.Exception.Message)" 'WARN'
+    }
 }
 
 function Invoke-InferenceProbe {
@@ -607,4 +628,5 @@ Write-Log '=== harness run complete: swap lifecycle OK ==='
 $Result.duration_s = [math]::Round(((Get-Date) - $StartAt).TotalSeconds, 1)
 Write-Report $Result
 Write-Log "=== harness done exit=0 duration=$($Result.duration_s)s ==="
+Release-Lock
 exit 0
