@@ -225,7 +225,9 @@ function Write-Report {
     if (-not (Test-Path $ReportsDir)) { New-Item -ItemType Directory -Path $ReportsDir -Force | Out-Null }
     $R | ConvertTo-Json -Depth 8 | Set-Content -Path $ReportPath -Encoding UTF8
     Write-Log "Report written: $ReportPath"
-    Update-TrendLedger $R
+    # Dry runs never touched the real pipeline - keep them out of the trend
+    # ledger so the history stays trustworthy (report file is still written).
+    if (-not $R.dry_run) { Update-TrendLedger $R }
 }
 
 # --- helpers ------------------------------------------------------------------
